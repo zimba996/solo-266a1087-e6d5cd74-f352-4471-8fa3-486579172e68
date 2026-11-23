@@ -9,11 +9,15 @@ from app.logic import (  # noqa: E402
     CSVParseError,
     CONFLICT,
     DRY,
+    MAX_DETAIL_PAGE,
     MISSING,
     WATER,
     Record,
     compute,
+    iter_blocks,
+    page_blocks,
     parse_csv,
+    result_fingerprint,
 )
 
 
@@ -24,6 +28,11 @@ def r(frame, pri, x0, y0, x1, y1, result):
 
 def cell(result_obj, pre, post):
     return result_obj["matrix"][pre - 1][post - 1]
+
+
+def blocks_of(records, bbox, pre, post):
+    """该组合格的全部区块（测试辅助：遍历生成器，便于断言）。"""
+    return list(iter_blocks(records, bbox, pre_state=pre, post_state=post))
 
 
 class ComputeTests(unittest.TestCase):
@@ -45,7 +54,7 @@ class ComputeTests(unittest.TestCase):
         total = sum(c["area"] for row in out["matrix"] for c in row)
         self.assertEqual(total, 10000)
         # 下钻明细的坐标与片号
-        blocks = out["blocks_by_cell"][f"{DRY}-{WATER}"]
+        blocks = blocks_of(records, bbox, DRY, WATER)
         self.assertEqual(len(blocks), 1)
         self.assertEqual(
             (blocks[0]["xmin"], blocks[0]["ymin"], blocks[0]["xmax"], blocks[0]["ymax"]),
@@ -67,7 +76,7 @@ class ComputeTests(unittest.TestCase):
         self.assertEqual(cell(out, DRY, DRY)["area"], 5000)
         self.assertEqual(cell(out, WATER, DRY)["area"], 5000)
         # 高优先级区块明细只应出现 high
-        blocks = out["blocks_by_cell"][f"{DRY}-{DRY}"]
+        blocks = blocks_of(records, bbox, DRY, DRY)
         self.assertTrue(all(b["pre_frames"] == ["high"] for b in blocks))
 
     def test_same_priority_conflict_lists_all_frames(self):
@@ -82,7 +91,7 @@ class ComputeTests(unittest.TestCase):
         out = compute(records, bbox)
         self.assertEqual(cell(out, CONFLICT, WATER)["area"], 1600)
         self.assertEqual(cell(out, DRY, WATER)["area"], 8400)
-        blocks = out["blocks_by_cell"][f"{CONFLICT}-{WATER}"]
+        blocks = blocks_of(records, bbox, CONFLICT, WATER)
         frames = sorted(f for b in blocks for f in b["pre_frames"])
         self.assertEqual(frames, ["A", "B"])
 
@@ -96,7 +105,7 @@ class ComputeTests(unittest.TestCase):
         # 灾后整期缺判
         self.assertEqual(cell(out, DRY, MISSING)["area"], 900)
         self.assertEqual(cell(out, MISSING, MISSING)["area"], 9100)
-        blocks = out["blocks_by_cell"][f"{MISSING}-{MISSING}"]
+        blocks = blocks_of(records, bbox, MISSING, MISSING)
         self.assertTrue(all(b["pre_frames"] == [] and b["post_frames"] == [] for b in blocks))
 
     def test_exclusion_recomputes_with_remaining_evidence(self):
@@ -164,7 +173,7 @@ class ComputeTests(unittest.TestCase):
         }
         out = compute(records, bbox)
         # 片号集合不同，不应合并：两个区块，面积各 5000
-        blocks = out["blocks_by_cell"][f"{DRY}-{WATER}"]
+        blocks = blocks_of(records, bbox, DRY, WATER)
         self.assertEqual(len(blocks), 2)
         self.assertEqual(sum(b["area"] for b in blocks), 10000)
 
@@ -178,8 +187,116 @@ class ComputeTests(unittest.TestCase):
             "post": [r("P", 5, 0, 0, 10, 10, WATER)],
         }
         out = compute(records, bbox)
-        blocks = out["blocks_by_cell"][f"{DRY}-{WATER}"]
+        blocks = blocks_of(records, bbox, DRY, WATER)
         self.assertEqual(blocks[0]["pre_frames"], ["A"])
+
+
+def many_blocks_records(n=250):
+    """构造 ``n`` 个互不相同的灾后片号，产生 n 个 DRY->WATER 区块。
+
+    每个片号覆盖一条独立的窄条（x 区间不重叠），灾前统一干地覆盖全域，
+    避免同键合并，从而得到 n 个不同片号集合的区块。
+    """
+    post = [r(f"Q{i}", 5, i * 10, 0, i * 10 + 10, 100, WATER) for i in range(n)]
+    return {"pre": [r("P", 5, 0, 0, n * 10, 100, DRY)], "post": post}, (0, 0, n * 10, 100)
+
+
+class DetailPagingTests(unittest.TestCase):
+    def test_page_cap_is_100_even_if_requested_more(self):
+        records, bbox = many_blocks_records(250)
+        page = page_blocks(records, bbox, pre_state=DRY, post_state=WATER, limit=10_000)
+        self.assertEqual(MAX_DETAIL_PAGE, 100)
+        self.assertEqual(len(page["blocks"]), 100)
+        self.assertTrue(page["has_more"])
+        self.assertIsNotNone(page["next_cursor"])
+
+    def test_paging_covers_every_block_once_in_order(self):
+        records, bbox = many_blocks_records(250)
+        expected = list(iter_blocks(records, bbox, pre_state=DRY, post_state=WATER))
+        self.assertEqual(len(expected), 250)
+
+        collected = []
+        cursor = None
+        batches = 0
+        while True:
+            page = page_blocks(
+                records, bbox, pre_state=DRY, post_state=WATER,
+                cursor=cursor, limit=100,
+            )
+            batches += 1
+            self.assertLessEqual(len(page["blocks"]), 100)
+            collected.extend(page["blocks"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+            self.assertIsNotNone(cursor)
+            self.assertLess(batches, 100)
+        # 不重不漏，且顺序与一次性遍历完全一致（沿用既有区块顺序）
+        self.assertEqual(collected, expected)
+
+    def test_block_count_in_matrix_matches_paged_total(self):
+        records, bbox = many_blocks_records(250)
+        out = compute(records, bbox)
+        total = 0
+        cursor = None
+        while True:
+            page = page_blocks(
+                records, bbox, pre_state=DRY, post_state=WATER,
+                cursor=cursor, limit=100,
+            )
+            total += len(page["blocks"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+        self.assertEqual(total, cell(out, DRY, WATER)["block_count"])
+        self.assertEqual(total, 250)
+
+    def test_fingerprint_changes_with_scope_csv_and_exclusions(self):
+        records, bbox = many_blocks_records(5)
+        base = result_fingerprint(records, bbox)
+        self.assertEqual(base, result_fingerprint(records, bbox))
+        # 范围
+        self.assertNotEqual(base, result_fingerprint(records, (0, 0, 51, 100)))
+        # CSV
+        changed = {
+            "pre": records["pre"],
+            "post": records["post"][:-1],
+        }
+        self.assertNotEqual(base, result_fingerprint(changed, bbox))
+        # 排除项
+        self.assertNotEqual(
+            base, result_fingerprint(records, bbox, {"pre": ["P"], "post": []})
+        )
+
+
+class MemoryBoundTests(unittest.TestCase):
+    def test_compute_does_not_materialize_grid(self):
+        """汇总不得依赖 nx*ny 的网格对象。
+
+        用 faceted 记录堆出大量切分边，若实现保留整张网格，内存/对象数会
+        随 nx*ny 暴涨；这里通过 tracemalloc 峰值粗略约束，并验证正确性。
+        """
+        import tracemalloc
+
+        # 40 条灾前 + 40 条灾后，交错边界 => 81x81 网格。
+        pre = [r(f"P{i}", 5, i, 0, 81 - i, 81, DRY) for i in range(1, 41)]
+        post = [r(f"Q{i}", 5, 0, i, 81, 81 - i, WATER) for i in range(1, 41)]
+        records = {"pre": pre, "post": post}
+        bbox = (0, 0, 81, 81)
+
+        tracemalloc.start()
+        out = compute(records, bbox)
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        self.assertEqual(out["totals"]["grid_cells"], 81 * 81)
+        self.assertEqual(
+            out["totals"]["bbox_area"],
+            sum(c["area"] for row in out["matrix"] for c in row),
+        )
+        # 网格若被完整物化，仅 6561 个状态元组就远超 1 MiB；流式实现应远低于此。
+        self.assertLess(peak, 1_000_000)
+
 
 
 class CsvParseTests(unittest.TestCase):

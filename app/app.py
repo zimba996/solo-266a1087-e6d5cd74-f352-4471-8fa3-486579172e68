@@ -11,12 +11,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from flask import Flask, jsonify, render_template, request
 
@@ -121,7 +122,11 @@ def _parse_bbox(payload: dict) -> Tuple[int, int, int, int]:
 
 
 def _build_view(state: dict) -> dict:
-    """组装前端所需状态；条件不足时 result 为 None。"""
+    """组装前端所需状态；条件不足时 result 为 None。
+
+    ``result`` 只含 4x4 面积矩阵与各格区块数，不再内嵌任何区块明细；
+    明细须按格调用 ``/api/detail`` 分批获取（见 :func:`api_detail`）。
+    """
     view = {
         "bbox": state["bbox"],
         "uploaded": dict(state["uploaded"]),
@@ -135,14 +140,36 @@ def _build_view(state: dict) -> dict:
         },
         "result": None,
     }
-    if state["bbox"] is not None and all(state["uploaded"].values()):
-        records_by_period = {p: _records_from_dicts(state["records"][p]) for p in PERIODS}
-        view["result"] = logic.compute(
-            records_by_period,
-            tuple(state["bbox"]),  # type: ignore[arg-type]
-            state["exclusions"],
-        )
+    if _result_ready(state):
+        view["result"] = _compute_result(state)
     return view
+
+
+def _result_ready(state: dict) -> bool:
+    return state["bbox"] is not None and all(state["uploaded"].values())
+
+
+def _compute_result(state: dict) -> dict:
+    records_by_period = {p: _records_from_dicts(state["records"][p]) for p in PERIODS}
+    bbox = tuple(state["bbox"])  # type: ignore[arg-type]
+    result = logic.compute(records_by_period, bbox, state["exclusions"])
+    # 结果指纹随矩阵一起下发；明细请求须带回同一指纹，变化即拒绝旧游标。
+    result["fingerprint"] = logic.result_fingerprint(
+        records_by_period, bbox, state["exclusions"]
+    )
+    return result
+
+
+def _current_fingerprint(state: dict) -> Optional[str]:
+    """当前结果指纹；结果未就绪时为 None。"""
+    if not _result_ready(state):
+        return None
+    records_by_period = {p: _records_from_dicts(state["records"][p]) for p in PERIODS}
+    return logic.result_fingerprint(
+        records_by_period,
+        tuple(state["bbox"]),  # type: ignore[arg-type]
+        state["exclusions"],
+    )
 
 
 @app.get("/")
@@ -215,6 +242,82 @@ def api_exclusions():
         new_exclusions[period] = list(dict.fromkeys(frames))
     state["exclusions"] = new_exclusions
     return jsonify({"ok": True, "state": _build_view(state)})
+
+
+@app.get("/api/detail")
+def api_detail():
+    """按格、分批读取区块明细。
+
+    查询参数：
+      - ``pre`` / ``post``：组合格的两期状态（1..4）
+      - ``fingerprint``：该批所依据的结果指纹；与当前结果不一致即拒绝
+      - ``cursor``：可选的上一批 ``next_cursor``（JSON 数组 ``[y, x]``）；
+        省略表示从该格第一个区块开始
+      - ``limit``：本批上限，服务端硬上限 100
+
+    返回 ``{"ok": true, "blocks": [...], "returned": n,
+    "next_cursor": [y, x] | null, "has_more": bool, "fingerprint": ...}``。
+    旧指纹（核查范围、已生效 CSV 或排除项已变）返回 409，前端提示按新结果
+    重开该格，而不是继续拼接过期明细。
+    """
+    state = get_state()
+    if not _result_ready(state):
+        return jsonify({"ok": False, "error": "结果尚未就绪，请先设定范围并上传两期 CSV"}), 409
+
+    try:
+        pre_state = int(request.args.get("pre", ""))
+        post_state = int(request.args.get("post", ""))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "pre/post 必须为 1..4 的状态编号"}), 400
+    if pre_state not in logic.STATE_ORDER or post_state not in logic.STATE_ORDER:
+        return jsonify({"ok": False, "error": "pre/post 必须为 1..4 的状态编号"}), 400
+
+    fingerprint = request.args.get("fingerprint") or ""
+    if fingerprint != _current_fingerprint(state):
+        return jsonify(
+            {
+                "ok": False,
+                "stale": True,
+                "error": "结果已更新（核查范围、CSV 或排除项有变化），"
+                "旧明细不再有效，请按新结果重新打开该格。",
+            }
+        ), 409
+
+    cursor = None
+    raw_cursor = request.args.get("cursor")
+    if raw_cursor:
+        try:
+            parsed = json.loads(raw_cursor)
+            if not isinstance(parsed, list) or len(parsed) != 2:
+                raise ValueError
+            cursor = (int(parsed[0]), int(parsed[1]))
+        except (TypeError, ValueError, KeyError, IndexError, json.JSONDecodeError):
+            return jsonify({"ok": False, "error": "无效的明细游标"}), 400
+
+    try:
+        limit = int(request.args.get("limit", logic.MAX_DETAIL_PAGE))
+    except (TypeError, ValueError):
+        limit = logic.MAX_DETAIL_PAGE
+    limit = max(1, min(limit, logic.MAX_DETAIL_PAGE))
+
+    records_by_period = {p: _records_from_dicts(state["records"][p]) for p in PERIODS}
+    page = logic.page_blocks(
+        records_by_period,
+        tuple(state["bbox"]),  # type: ignore[arg-type]
+        state["exclusions"],
+        pre_state=pre_state,
+        post_state=post_state,
+        cursor=cursor,
+        limit=limit,
+    )
+    page.update({
+        "ok": True,
+        "fingerprint": fingerprint,
+        "pre_state": pre_state,
+        "post_state": post_state,
+        "limit": limit,
+    })
+    return jsonify(page)
 
 
 @app.get("/api/sample/<period>")

@@ -97,6 +97,12 @@ table.blocks { border-collapse: collapse; width: 100%; margin-top: 10px; font-si
 table.blocks th, table.blocks td { border: 1px solid #d5e0ec; padding: 6px 8px; text-align: left; }
 table.blocks th { background: #eef3f8; white-space: nowrap; }
 table.blocks td.frames { max-width: 260px; word-break: break-all; }
+.detail-foot { margin-top: 12px; display: flex; align-items: center; gap: 12px; }
+.detail-foot .loading { font-size: 13px; color: #52606d; }
+.detail-stale {
+  padding: 12px 14px; border: 1px solid #f5c6c0; border-radius: 8px;
+  background: #fdecea; color: #b42318; font-size: 13px;
+}
 .pill { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: 11px; margin-right: 4px; }
 .pill-water { background: #dbeeff; color: #0b63b6; }
 .pill-dry { background: #f3ede2; color: #8a5a17; }

@@ -22,6 +22,22 @@
 
   let current = null;
 
+  // 明细分批状态：同一时间只展开一个面积格。
+  // fingerprint 来自矩阵结果，服务端据此拒绝过期游标。
+  const detail = {
+    key: null,
+    title: "",
+    fingerprint: null,
+    expected: 0,   // 矩阵中该格的区块总数
+    blocks: [],    // 已加载的区块
+    cursor: null,  // 下一批起点（null 且未开始 => 从头）
+    hasMore: false,
+    started: false,
+    loading: false,
+    stale: false,
+    seq: 0,        // 防止旧请求回包覆盖新展开的格
+  };
+
   function flash(message, isError) {
     const el = isError ? els.error : els.ok;
     const other = isError ? els.ok : els.error;
@@ -41,9 +57,31 @@
       throw new Error("服务器响应无法解析（HTTP " + resp.status + "）");
     }
     if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || "请求失败（HTTP " + resp.status + "）");
+      const err = new Error(data.error || "请求失败（HTTP " + resp.status + "）");
+      err.status = resp.status;
+      err.stale = !!data.stale;
+      throw err;
     }
     return data.state;
+  }
+
+  // 明细接口返回完整 payload（非统一的 state 包装）
+  async function apiDetail(params) {
+    const qs = new URLSearchParams(params);
+    const resp = await fetch("/api/detail?" + qs.toString());
+    let data;
+    try {
+      data = await resp.json();
+    } catch (e) {
+      throw new Error("服务器响应无法解析（HTTP " + resp.status + "）");
+    }
+    if (!resp.ok || data.ok === false) {
+      const err = new Error(data.error || "请求失败（HTTP " + resp.status + "）");
+      err.status = resp.status;
+      err.stale = !!data.stale;
+      throw err;
+    }
+    return data;
   }
 
   function statePillClass(s) {
@@ -105,6 +143,10 @@
     if (!result) {
       els.resultPending.hidden = false;
       els.resultBody.hidden = true;
+      if (detail.key && !detail.stale) {
+        detail.stale = true;
+        detail.hasMore = false;
+      }
       return;
     }
     els.resultPending.hidden = true;
@@ -138,6 +180,7 @@
           : `<div class="area zero">0</div><div class="meta">—</div>`;
         const tag = cell.is_new_water && cell.area > 0 ? `<span class="tag">新增积水</span>` : "";
         return `<td class="cell ${clickable} ${highlight}" data-key="${key}"
+                  data-count="${cell.block_count}"
                   data-title="${escapeAttr(cell.pre_label + " → " + cell.post_label)}">
                   ${areaHtml}${tag}</td>`;
       }).join("");
@@ -145,14 +188,117 @@
     }).join("");
 
     $$("#matrix-table td.cell.clickable").forEach((td) => {
-      td.addEventListener("click", () => openDetail(td.dataset.key, td.dataset.title));
+      td.addEventListener("click", () => openDetail(td.dataset.key, td.dataset.title, Number(td.dataset.count)));
     });
+
+    // 结果已更新：若明细面板正开着，标记其依据的结果已过期。
+    if (detail.key) markDetailStaleIfChanged();
   }
 
-  function openDetail(key, title) {
-    const blocks = current.result.blocks_by_cell[key] || [];
-    els.detailTitle.textContent = `${title}：区块明细（${blocks.length} 个，点击面积格子查看）`;
-    const rows = blocks.map((b, idx) => `
+  function currentKeyId(key) {
+    const [pre, post] = key.split("-");
+    return { pre, post };
+  }
+
+  function findCell(key) {
+    if (!current || !current.result) return null;
+    const [pre, post] = key.split("-").map(Number);
+    for (const row of current.result.matrix) {
+      for (const cell of row) {
+        if (cell.pre_state === pre && cell.post_state === post) return cell;
+      }
+    }
+    return null;
+  }
+
+  function markDetailStaleIfChanged() {
+    if (!detail.key || detail.stale) return;
+    const cell = findCell(detail.key);
+    if (!cell || cell.area <= 0) {
+      // 该格在新结果中已不存在或为空：关闭并提示。
+      detail.stale = true;
+      renderDetail();
+      return;
+    }
+    if (current.result.fingerprint !== detail.fingerprint) {
+      detail.stale = true;
+      renderDetail();
+    }
+  }
+
+  function openDetail(key, title, expected) {
+    // 点开即从头读取该格，不复用任何旧结果/旧游标。
+    detail.seq += 1;  // 使任一在途请求作废
+    detail.key = key;
+    detail.title = title;
+    detail.fingerprint = current.result.fingerprint;
+    detail.expected = expected || 0;
+    detail.blocks = [];
+    detail.cursor = null;
+    detail.hasMore = false;
+    detail.started = false;
+    detail.loading = false;
+    detail.stale = false;
+    els.detailPanel.hidden = false;
+    renderDetail();
+    loadNextDetailBatch();
+    els.detailPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  async function loadNextDetailBatch() {
+    if (detail.loading || detail.stale || (detail.started && !detail.hasMore)) return;
+    const { pre, post } = currentKeyId(detail.key);
+    const seq = detail.seq;
+    detail.loading = true;
+    renderDetail();
+    const params = {
+      pre,
+      post,
+      fingerprint: detail.fingerprint,
+      limit: "100",
+    };
+    if (detail.cursor) params.cursor = JSON.stringify(detail.cursor);
+    try {
+      const page = await apiDetail(params);
+      if (seq !== detail.seq) return;  // 期间已切到别的格
+      detail.blocks = detail.blocks.concat(page.blocks || []);
+      detail.cursor = page.next_cursor || null;
+      detail.hasMore = !!page.has_more;
+      detail.started = true;
+    } catch (e) {
+      if (seq !== detail.seq) return;
+      if (e.stale) {
+        // 结果已变：拒绝把过期明细拼到新矩阵上，提示重开该格。
+        detail.stale = true;
+        detail.hasMore = false;
+        flash(e.message, true);
+      } else {
+        flash("明细加载失败：" + e.message, true);
+      }
+    } finally {
+      if (seq === detail.seq) {
+        detail.loading = false;
+        renderDetail();
+      }
+    }
+  }
+
+  function renderDetail() {
+    if (!detail.key) return;
+    const el = els.detailContent;
+    if (detail.stale) {
+      els.detailTitle.textContent = `${detail.title}：区块明细`;
+      el.innerHTML =
+        `<div class="detail-stale">核查范围、CSV 或排除项已更新，当前明细基于旧结果，` +
+        `已停止加载。请按新结果重新点击该面积格。</div>`;
+      return;
+    }
+    const totalText = detail.expected
+      ? `已加载 ${detail.blocks.length} / ${detail.expected} 个`
+      : `已加载 ${detail.blocks.length} 个`;
+    els.detailTitle.textContent = `${detail.title}：区块明细（${totalText}）`;
+
+    const rows = detail.blocks.map((b, idx) => `
       <tr>
         <td>${idx + 1}</td>
         <td>(${b.xmin}, ${b.ymin}) → (${b.xmax}, ${b.ymax})</td>
@@ -166,16 +312,29 @@
           <span class="frames">${b.post_frames.length ? b.post_frames.map(escapeHtml).join("、") : "（无覆盖）"}</span>
         </td>
       </tr>`).join("");
-    els.detailContent.innerHTML = `
+
+    let footer = "";
+    if (detail.loading) {
+      footer = `<div class="detail-foot"><span class="loading">正在加载本批（最多 100 条）…</span></div>`;
+    } else if (detail.hasMore) {
+      footer = `<div class="detail-foot">
+        <button type="button" class="btn btn-primary" id="detail-more">加载下一批（从停下的位置继续）</button>
+      </div>`;
+    } else if (detail.started) {
+      footer = `<div class="detail-foot"><span class="hint">已加载全部 ${detail.blocks.length} 个区块。</span></div>`;
+    }
+
+    el.innerHTML = `
       <table class="blocks">
         <thead><tr>
           <th>#</th><th>区块矩形坐标（整数米）</th><th>面积 m²</th>
           <th>灾前最高优先级片号</th><th>灾后最高优先级片号</th>
         </tr></thead>
         <tbody>${rows}</tbody>
-      </table>`;
-    els.detailPanel.hidden = false;
-    els.detailPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      </table>${footer}`;
+
+    const more = $("#detail-more");
+    if (more) more.addEventListener("click", loadNextDetailBatch);
   }
 
   function renderAll() {
@@ -265,7 +424,10 @@
     }
   });
 
-  els.detailClose.addEventListener("click", () => { els.detailPanel.hidden = true; });
+  els.detailClose.addEventListener("click", () => {
+    detail.seq += 1;  // 关闭后使在途请求作废，避免回包再渲染
+    els.detailPanel.hidden = true;
+  });
 
   // ---- 初始化 ------------------------------------------------------------
   (async function init() {

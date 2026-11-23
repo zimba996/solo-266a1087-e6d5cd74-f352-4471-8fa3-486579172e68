@@ -1,6 +1,7 @@
 """Flask 端到端测试：上传、失败保留结果、排除影像联动。"""
 
 import io
+import json
 import sys
 import unittest
 
@@ -97,7 +98,11 @@ class AppFlowTests(unittest.TestCase):
         # HIGH 被排除：LOW 积水生效 -> 积水->积水 10000；干地->积水归零
         self.assertEqual(updated["matrix"][0][0]["area"], 10000)
         self.assertEqual(updated["matrix"][1][0]["area"], 0)
-        blocks = updated["blocks_by_cell"]["1-1"]
+        fp = updated["fingerprint"]
+        detail = self.client.get(
+            "/api/detail", query_string={"pre": 1, "post": 1, "fingerprint": fp}
+        ).get_json()
+        blocks = detail["blocks"]
         self.assertTrue(all(b["pre_frames"] == ["LOW"] for b in blocks))
         self.assertEqual(updated["periods"]["pre"]["excluded_frames"], ["HIGH"])
 
@@ -108,6 +113,136 @@ class AppFlowTests(unittest.TestCase):
         # 恢复勾选（清空排除）
         back = self.client.post("/api/exclusions", json={"pre": [], "post": []})
         self.assertEqual(back.get_json()["state"]["result"]["matrix"][1][0]["area"], 10000)
+
+    def test_result_has_no_inline_detail_blocks(self):
+        self._prepare_basic()
+        result = self.client.get("/api/state").get_json()["result"]
+        self.assertNotIn("blocks_by_cell", result)
+        self.assertIn("fingerprint", result)
+        cell = result["matrix"][1][0]  # 干地 -> 积水
+        self.assertEqual(cell["area"], 4000)
+        self.assertEqual(cell["block_count"], 1)
+
+    def test_detail_paging_and_next_batch(self):
+        self._prepare_basic()
+        result = self.client.get("/api/state").get_json()["result"]
+        fp = result["fingerprint"]
+        first = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": fp,
+        }).get_json()
+        self.assertEqual(first["ok"], True)
+        self.assertEqual(first["returned"], 1)
+        self.assertIsNone(first["next_cursor"])
+        self.assertEqual(first["blocks"][0]["post_frames"], ["QB"])
+        self.assertEqual(first["blocks"][0]["pre_frames"], ["PA"])
+
+    def test_detail_rejects_stale_fingerprint(self):
+        self._prepare_basic()
+        stale = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": "stale-token",
+        })
+        self.assertEqual(stale.status_code, 409)
+        payload = stale.get_json()
+        self.assertTrue(payload["stale"])
+        self.assertIn("重新打开该格", payload["error"])
+
+    def test_detail_rejected_after_exclusion_change(self):
+        self.client.post("/api/bbox", json={
+            "xmin": 0, "ymin": 0, "xmax": 100, "ymax": 100,
+        })
+        self._post_csv("pre", PRE_CSV)
+        self._post_csv("post", POST_CSV)
+        fp = self.client.get("/api/state").get_json()["result"]["fingerprint"]
+        ok = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": fp,
+        })
+        self.assertEqual(ok.status_code, 200)
+
+        # 排除项变化后旧指纹必须失效
+        self.client.post("/api/exclusions", json={"pre": [], "post": ["QB"]})
+        stale = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": fp,
+        })
+        self.assertEqual(stale.status_code, 409)
+
+    def test_failed_upload_keeps_detail_paging(self):
+        self._prepare_basic()
+        fp = self.client.get("/api/state").get_json()["result"]["fingerprint"]
+        first = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": fp,
+        }).get_json()
+
+        bad = self._post_csv("post", "片号,优先级\n坏,数据\n")
+        self.assertEqual(bad.status_code, 400)
+
+        # 上传失败后同一指纹仍可取后续批次（此处仅一页，验证仍 200）
+        again = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": first["fingerprint"],
+        })
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.get_json()["blocks"], first["blocks"])
+
+    def test_detail_paging_over_100_blocks(self):
+        # 40 条嵌套方块（每期上限内）产生上千个 DIFFERENT 键的区块，
+        # 干地->积水格需要多批才能读完。
+        result = self._prepare_nested()
+        fp = result["fingerprint"]
+        expected_count = result["matrix"][1][0]["block_count"]
+        self.assertGreater(expected_count, 100)
+
+        collected = []
+        cursor = None
+        batches = 0
+        while True:
+            qs = {"pre": 2, "post": 1, "fingerprint": fp, "limit": 100}
+            if cursor is not None:
+                qs["cursor"] = json.dumps(cursor)
+            page = self.client.get("/api/detail", query_string=qs).get_json()
+            self.assertEqual(page["ok"], True)
+            self.assertLessEqual(page["returned"], 100)
+            collected.extend(page["blocks"])
+            batches += 1
+            self.assertLess(batches, 1000)
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+            self.assertIsNotNone(cursor)
+        self.assertEqual(len(collected), expected_count)
+        self.assertEqual(batches, (expected_count + 99) // 100)
+        areas = sum(b["area"] for b in collected)
+        self.assertEqual(areas, result["matrix"][1][0]["area"])
+
+    def test_detail_limit_cannot_exceed_100(self):
+        result = self._prepare_nested()
+        fp = result["fingerprint"]
+        page = self.client.get("/api/detail", query_string={
+            "pre": 2, "post": 1, "fingerprint": fp, "limit": 99999,
+        }).get_json()
+        self.assertEqual(page["returned"], 100)
+        self.assertTrue(page["has_more"])
+
+    def _prepare_nested(self):
+        header = "片号,优先级,xmin,ymin,xmax,ymax,判读结果\n"
+        self.client.post("/api/bbox", json={
+            "xmin": 0, "ymin": 0, "xmax": 100, "ymax": 100,
+        })
+        self._post_csv("pre", header + "P,5,0,0,100,100,干地\n")
+        post_rows = "".join(
+            f"Q{i},5,{i},{i},{100 - i},{100 - i},积水\n" for i in range(1, 40)
+        )
+        self._post_csv("post", header + post_rows)
+        return self.client.get("/api/state").get_json()["result"]
+
+    def test_detail_requires_ready_result(self):
+        resp = self.client.get("/api/detail", query_string={"pre": 1, "post": 1})
+        self.assertEqual(resp.status_code, 409)
+
+    def _prepare_basic(self):
+        self.client.post("/api/bbox", json={
+            "xmin": 0, "ymin": 0, "xmax": 100, "ymax": 100,
+        })
+        self._post_csv("pre", PRE_CSV)
+        self._post_csv("post", POST_CSV)
 
     def test_bbox_validation_preserves_old_bbox(self):
         self.client.post("/api/bbox", json={
